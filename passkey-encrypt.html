@@ -1,0 +1,108 @@
+<!doctype html>
+<title>Passkey PRF file encryption</title>
+<style>
+  body { font: 14px system-ui; max-width: 40em; margin: 2em auto; padding: 0 1em; }
+  .row { display: flex; gap: .5em; align-items: center; margin: .75em 0; }
+  pre { background: #f4f4f4; padding: .75em; white-space: pre-wrap; }
+</style>
+
+<h1>Passkey-encrypted file demo</h1>
+
+<div class="row">
+  <button id="register">Register passkey</button>
+  <button id="lock">Lock (clear cached key)</button>
+</div>
+
+<div class="row">
+  <input type="file" id="encryptFile">
+  <button id="encrypt">Encrypt</button>
+</div>
+
+<div class="row">
+  <input type="file" id="decryptFile" accept=".enc">
+  <button id="decrypt">Decrypt</button>
+</div>
+
+<pre id="out"></pre>
+
+<script>
+const log = (...a) => out.textContent += a.join(" ") + "\n";
+const b64 = b => btoa(String.fromCharCode(...new Uint8Array(b)));
+const b64d = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const rand = n => crypto.getRandomValues(new Uint8Array(n));
+
+const PRF_SALT = new TextEncoder().encode("my-app:file-encryption:v1");
+
+function download(bytes, filename) {
+  const url = URL.createObjectURL(new Blob([bytes]));
+  const a = Object.assign(document.createElement("a"), { href: url, download: filename });
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+register.onclick = async () => {
+  const cred = await navigator.credentials.create({
+    publicKey: {
+      challenge: rand(32),
+      rp: { name: "PRF Demo", id: location.hostname },
+      user: { id: rand(16), name: "demo", displayName: "Demo User" },
+      pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
+      authenticatorSelection: { residentKey: "required", userVerification: "required" },
+      extensions: { prf: {} },
+    },
+  });
+  localStorage.credId = b64(cred.rawId);
+  const ext = cred.getClientExtensionResults();
+  log("Registered. PRF enabled:", ext.prf?.enabled === true);
+};
+
+let cachedKey = null;
+lock.onclick = () => { cachedKey = null; log("Cached key cleared."); };
+
+async function deriveKey() {
+  if (cachedKey) return cachedKey;
+  const assertion = await navigator.credentials.get({
+    publicKey: {
+      challenge: rand(32),
+      allowCredentials: localStorage.credId
+        ? [{ type: "public-key", id: b64d(localStorage.credId) }]
+        : [],
+      userVerification: "required",
+      extensions: { prf: { eval: { first: PRF_SALT } } },
+    },
+  });
+  const prfOut = assertion.getClientExtensionResults().prf?.results?.first;
+  if (!prfOut) throw new Error("No PRF output — authenticator/browser doesn't support it.");
+  cachedKey = await crypto.subtle.importKey("raw", prfOut, "AES-GCM", false, ["encrypt", "decrypt"]);
+  return cachedKey;
+}
+
+// File format: [12 bytes IV][ciphertext]
+encrypt.onclick = async () => {
+  const file = encryptFile.files[0];
+  if (!file) return log("Pick a file to encrypt.");
+  const key = await deriveKey();
+  const iv = rand(12);
+  const ct = new Uint8Array(await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv }, key, await file.arrayBuffer(),
+  ));
+  const out = new Uint8Array(iv.length + ct.length);
+  out.set(iv, 0);
+  out.set(ct, iv.length);
+  download(out, file.name + ".enc");
+  log("Encrypted", file.name, "→", file.name + ".enc", `(${out.length} bytes)`);
+};
+
+decrypt.onclick = async () => {
+  const file = decryptFile.files[0];
+  if (!file) return log("Pick an encrypted file to decrypt.");
+  const buf = new Uint8Array(await file.arrayBuffer());
+  const iv = buf.subarray(0, 12);
+  const ct = buf.subarray(12);
+  const key = await deriveKey();
+  const pt = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ct));
+  const outName = file.name.endsWith(".enc") ? file.name.slice(0, -4) : file.name + ".decrypted";
+  download(pt, outName);
+  log("Decrypted", file.name, "→", outName, `(${pt.length} bytes)`);
+};
+</script>
